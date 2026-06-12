@@ -2,7 +2,6 @@ use colored::*;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::{Arc, Mutex};
@@ -10,27 +9,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = "0.1.0";
 
-// In-memory session log entry
 #[derive(Clone)]
 struct LogEntry {
-    timestamp: u64,
     command: String,
     exit_code: i32,
 }
 
-struct GhostShell {
-    session_id: String,
+struct Session {
+    id: String,
     log: Arc<Mutex<Vec<LogEntry>>>,
-    home_override: PathBuf,
-    start_time: u64,
+    temp_home: PathBuf,
     cmd_count: usize,
 }
 
-fn generate_session_id() -> String {
+fn generate_id() -> String {
     use rand::Rng;
     let mut rng = rand::thread_rng();
-    let id: u32 = rng.gen();
-    format!("ghost-{:08x}", id)
+    format!("ghost-{:08x}", rng.gen::<u32>())
 }
 
 fn now_secs() -> u64 {
@@ -40,99 +35,17 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-fn print_banner(session_id: &str) {
-    println!();
-    println!("{}", "╔══════════════════════════════════════╗".bright_black());
-    println!("{} {} {}", "║".bright_black(), " GhostShell — leave no trace          ".white().bold(), "║".bright_black());
-    println!("{} {} {}", "║".bright_black(), format!(" Open Arc · v{}  · {}   ", VERSION, session_id).bright_black(), "║".bright_black());
-    println!("{}", "╚══════════════════════════════════════╝".bright_black());
-    println!();
-    println!("{} This session runs in memory only.", "⚠".yellow());
-    println!("{} No history. No logs. No traces.", "⚠".yellow());
-    println!("{} On exit, everything evaporates.", "⚠".yellow());
-    println!();
-    println!("{} Type {} to see commands. Type {} to exit.", "→".bright_black(), ":help".cyan(), ":exit".cyan());
-    println!();
-}
-
-fn print_help() {
-    println!();
-    println!("{}", "GhostShell built-in commands:".white().bold());
-    println!("  {}    — show this help", ":help".cyan());
-    println!("  {}     — show session log (in memory only)", ":log".cyan());
-    println!("  {}   — clear session log from memory", ":clear".cyan());
-    println!("  {}    — show session info", ":info".cyan());
-    println!("  {}    — exit and wipe everything", ":exit".cyan());
-    println!("  {}       — exit without confirmation", ":q".cyan());
-    println!();
-    println!("{} All other input is executed as shell commands.", "→".bright_black());
-    println!("{} No command history is written to disk.", "→".bright_black());
-    println!();
-}
-
-fn print_log(log: &[LogEntry]) {
-    if log.is_empty() {
-        println!("{} No commands in session log.", "→".bright_black());
-        return;
-    }
-    println!();
-    println!("{}", "Session log (memory only):".white().bold());
-    println!("{}", "─────────────────────────────────────".bright_black());
-    for (i, entry) in log.iter().enumerate() {
-        let status = if entry.exit_code == 0 {
-            "✓".green()
-        } else {
-            format!("✗({})", entry.exit_code).red()
-        };
-        println!("  {} {} {}", 
-            format!("{:>3}.", i + 1).bright_black(),
-            status,
-            entry.command.white()
-        );
-    }
-    println!("{}", "─────────────────────────────────────".bright_black());
-    println!("{} {} commands. Exists in RAM only.", "→".bright_black(), log.len());
-    println!();
-}
-
-fn print_info(shell: &GhostShell) {
-    let elapsed = now_secs() - shell.start_time;
-    let mins = elapsed / 60;
-    let secs = elapsed % 60;
-    println!();
-    println!("{}", "Session info:".white().bold());
-    println!("  {} {}", "ID:".bright_black(), shell.session_id.green());
-    println!("  {} {}m {}s", "Duration:".bright_black(), mins, secs);
-    println!("  {} {}", "Commands run:".bright_black(), shell.cmd_count.to_string().yellow());
-    println!("  {} RAM only — nothing written to disk", "Storage:".bright_black());
-    println!("  {} {}", "Temp home:".bright_black(), shell.home_override.display().to_string().bright_black());
-    println!();
-}
-
-fn wipe_temp_home(path: &Path) {
-    if path.exists() {
-        let _ = fs::remove_dir_all(path);
-    }
-}
-
-fn setup_temp_home(session_id: &str) -> PathBuf {
-    let tmp = PathBuf::from(format!("/tmp/.ghost-{}", session_id));
+fn setup_temp_home(id: &str) -> PathBuf {
+    let tmp = PathBuf::from(format!("/tmp/.{}", id));
     let _ = fs::create_dir_all(&tmp);
-    // Create minimal home structure in /tmp
-    let _ = fs::create_dir_all(tmp.join(".config"));
     tmp
 }
 
-fn prompt(cwd: &str, session_id: &str) -> String {
-    format!(
-        "{} {} {} ",
-        format!("ghost:{}", session_id).bright_black(),
-        cwd.cyan(),
-        "▶".bright_black()
-    )
+fn wipe(path: &Path) {
+    let _ = fs::remove_dir_all(path);
 }
 
-fn get_cwd_display() -> String {
+fn get_cwd() -> String {
     env::current_dir()
         .map(|p| {
             let home = env::var("HOME").unwrap_or_default();
@@ -146,12 +59,11 @@ fn get_cwd_display() -> String {
         .unwrap_or_else(|_| "?".to_string())
 }
 
-fn run_command(input: &str, home: &Path) -> i32 {
+fn run(input: &str, home: &Path) -> i32 {
     if input.is_empty() {
         return 0;
     }
 
-    // Handle cd specially since it affects the current process
     if input.starts_with("cd") {
         let parts: Vec<&str> = input.split_whitespace().collect();
         let target = if parts.len() < 2 {
@@ -162,14 +74,13 @@ fn run_command(input: &str, home: &Path) -> i32 {
         return match env::set_current_dir(&target) {
             Ok(_) => 0,
             Err(e) => {
-                eprintln!("{} cd: {}", "✗".red(), e);
+                eprintln!("cd: {}", e);
                 1
             }
         };
     }
 
-    // Run everything else through sh but with sanitized env
-    let status = Command::new("sh")
+    match Command::new("sh")
         .arg("-c")
         .arg(input)
         .env("HOME", home)
@@ -178,23 +89,21 @@ fn run_command(input: &str, home: &Path) -> i32 {
         .env("HISTFILESIZE", "0")
         .env("SAVEHIST", "0")
         .env_remove("BASH_HISTORY")
-        .status();
-
-    match status {
+        .status()
+    {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("{} {}", "✗".red(), e);
+            eprintln!("ghostshell: {}", e);
             127
         }
     }
 }
 
 fn main() {
-    let session_id = generate_session_id();
-    let temp_home = setup_temp_home(&session_id);
+    let id = generate_id();
+    let temp_home = setup_temp_home(&id);
     let log: Arc<Mutex<Vec<LogEntry>>> = Arc::new(Mutex::new(Vec::new()));
 
-    // Override HOME to temp dir so no dotfiles are read/written
     env::set_var("HOME", &temp_home);
     env::set_var("HISTFILE", "");
     env::set_var("HISTSIZE", "0");
@@ -202,32 +111,28 @@ fn main() {
     env::set_var("SAVEHIST", "0");
     env::remove_var("BASH_HISTORY");
 
-    let mut shell = GhostShell {
-        session_id: session_id.clone(),
+    let mut session = Session {
+        id: id.clone(),
         log: log.clone(),
-        home_override: temp_home.clone(),
-        start_time: now_secs(),
+        temp_home: temp_home.clone(),
         cmd_count: 0,
     };
 
-    print_banner(&session_id);
+    // Setup sigint handler
+    unsafe {
+        libc::signal(libc::SIGINT, handle_sigint as *const () as libc::sighandler_t);
+    }
 
-    // Setup clean exit on ctrl+c
-    let temp_home_ctrlc = temp_home.clone();
-    ctrlc_handler(temp_home_ctrlc);
+    let start = now_secs();
 
     loop {
-        let cwd = get_cwd_display();
-        let prompt_str = prompt(&cwd, &session_id);
-
-        // Print prompt
-        print!("{}", prompt_str);
+        let cwd = get_cwd();
+        print!("{}:{} $ ", session.id.bright_black(), cwd);
         io::stdout().flush().unwrap();
 
-        // Read input
         let mut input = String::new();
         match io::stdin().read_line(&mut input) {
-            Ok(0) => break, // EOF
+            Ok(0) => break,
             Ok(_) => {}
             Err(_) => break,
         }
@@ -237,76 +142,58 @@ fn main() {
             continue;
         }
 
-        // Built-in commands
         match input.as_str() {
             ":help" => {
-                print_help();
+                println!("ghostshell {}", VERSION);
+                println!();
+                println!("built-in commands:");
+                println!("  :help    show this");
+                println!("  :log     show session log");
+                println!("  :clear   clear session log");
+                println!("  :info    show session info");
+                println!("  :exit    exit and wipe");
+                println!();
+                println!("everything else runs as a shell command.");
                 continue;
             }
             ":log" => {
                 let l = log.lock().unwrap();
-                print_log(&l);
+                if l.is_empty() {
+                    println!("no commands in log.");
+                } else {
+                    for (i, e) in l.iter().enumerate() {
+                        let status = if e.exit_code == 0 { "ok".green() } else { format!("exit {}", e.exit_code).red() };
+                        println!("{:>3}  {}  {}", i + 1, status, e.command);
+                    }
+                }
                 continue;
             }
             ":clear" => {
-                let mut l = log.lock().unwrap();
-                l.clear();
-                println!("{} Session log cleared from memory.", "✓".green());
+                log.lock().unwrap().clear();
                 continue;
             }
             ":info" => {
-                print_info(&shell);
+                let elapsed = now_secs() - start;
+                println!("session  {}", session.id);
+                println!("uptime   {}m {}s", elapsed / 60, elapsed % 60);
+                println!("commands {}", session.cmd_count);
+                println!("storage  ram only");
                 continue;
             }
-            ":exit" | ":q" | "exit" | "quit" => {
-                break;
-            }
+            ":exit" | ":q" | "exit" | "quit" => break,
             _ => {}
         }
 
-        // Run command
-        let exit_code = run_command(&input, &temp_home);
-
-        // Log to memory only
-        let entry = LogEntry {
-            timestamp: now_secs(),
-            command: input.clone(),
-            exit_code,
-        };
-        log.lock().unwrap().push(entry);
-        shell.cmd_count += 1;
+        let code = run(&input, &temp_home);
+        log.lock().unwrap().push(LogEntry { command: input, exit_code: code });
+        session.cmd_count += 1;
     }
 
-    // Exit sequence
-    println!();
-    println!("{}", "─────────────────────────────────────".bright_black());
-    println!("{} GhostShell session ended.", "✦".yellow().bold());
-    println!("{} Wiping session data...", "→".bright_black());
-
-    // Wipe temp home
-    wipe_temp_home(&temp_home);
-
-    // Clear log from memory explicitly
-    {
-        let mut l = log.lock().unwrap();
-        l.clear();
-    }
-
-    println!("{} {} commands run. Nothing recorded.", "✓".green(), shell.cmd_count);
-    println!("{} No traces left behind.", "✦".bright_black());
-    println!("{}", "─────────────────────────────────────".bright_black());
-    println!();
-}
-
-fn ctrlc_handler(temp_home: PathBuf) {
-    // Simple signal handling — wipe on ctrl+c
-    unsafe {
-        libc::signal(libc::SIGINT, handle_sigint as libc::sighandler_t);
-    }
+    wipe(&temp_home);
+    log.lock().unwrap().clear();
 }
 
 extern "C" fn handle_sigint(_: libc::c_int) {
     println!();
-    println!("{} Interrupted. Session wiped.", "✦".yellow());
     process::exit(0);
 }

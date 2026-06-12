@@ -1,20 +1,12 @@
-# GhostShell
+# ghostshell
 
-> A terminal session that runs in RAM and leaves no trace.
+A shell session that leaves no trace.
 
-**GhostShell** is a zero-trace shell environment. Every command runs in an isolated session with no history written to disk, no dotfiles touched, no logs created. When you exit, the session evaporates completely.
-
-## What it does
-
-- Runs an isolated shell with a temporary HOME in `/tmp`
-- Disables all history mechanisms (`HISTFILE`, `HISTSIZE`, `BASH_HISTORY`)
-- Keeps an in-memory session log you can review before exit
-- Wipes the temp directory and clears all memory on exit
-- Works on Linux, WSL, and Android/Termux
+No history files. No logs. No dotfiles touched. When the session ends, the temporary home directory is wiped and the in-memory log is cleared.
 
 ## Install
 
-```bash
+```sh
 git clone https://github.com/open-arc/ghostshell
 cd ghostshell
 cargo build --release
@@ -23,43 +15,34 @@ sudo cp target/release/ghostshell /usr/local/bin/ghostshell
 
 ## Usage
 
-```bash
+```sh
 ghostshell
 ```
 
-That's it. You're in a ghost session.
+You get a prompt. Run commands normally. Nothing is written to disk.
 
 ```
-╔══════════════════════════════════════╗
-║  GhostShell — leave no trace          ║
-║  Open Arc · v0.1.0  · ghost-a3f9c1b2  ║
-╚══════════════════════════════════════╝
-
-⚠ This session runs in memory only.
-⚠ No history. No logs. No traces.
-⚠ On exit, everything evaporates.
+ghost-a3f9c1b2:~ $ ls
+ghost-a3f9c1b2:~ $ cat /etc/os-release
+ghost-a3f9c1b2:~ $ :exit
 ```
 
 ## Built-in commands
 
-| Command | Description |
-|---|---|
-| `:help` | Show help |
-| `:log` | View session log (memory only) |
-| `:clear` | Clear session log from memory |
-| `:info` | Show session info and stats |
-| `:exit` | Exit and wipe everything |
-
-All other input is passed to the system shell.
+| Command  | Description               |
+|----------|---------------------------|
+| `:help`  | Show help                 |
+| `:log`   | View in-memory session log|
+| `:clear` | Clear session log         |
+| `:info`  | Session stats             |
+| `:exit`  | Exit and wipe             |
 
 ## How it works
 
-GhostShell overrides your HOME to a temporary directory, strips all history environment variables, and runs commands through an isolated subprocess. On exit it wipes the temp directory and clears the in-memory log. No data touches your real home directory.
+ghostshell sets `HOME` to a temporary directory under `/tmp`, clears all history environment variables (`HISTFILE`, `HISTSIZE`, `BASH_HISTORY`), and runs commands through an isolated subprocess. On exit, the temp directory is deleted and the in-memory log is cleared.
 
-## Pair with DeadDrop
-
-GhostShell + [DeadDrop](https://github.com/open-arc/deaddrop) = work and transfer files with zero traces.
+It does not protect against kernel-level logging, swap, or memory forensics. It is a privacy tool for normal use, not a forensic sanitizer.
 
 ## License
 
-MIT — Open Arc · 2026
+MIT
